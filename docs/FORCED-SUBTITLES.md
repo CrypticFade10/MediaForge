@@ -63,7 +63,7 @@ python -m pip install ctranslate2==4.9.2 nvidia-cublas-cu12
 
 This CTranslate2 version uses its own CUDA convolution for Whisper and does not require a separate cuDNN package. MediaForge checks for the NVIDIA Python package and can also use compatible DLLs from an installed Toolkit or PATH. Run the command with the interpreter configured in **Python executable**. The cuBLAS wheel is a substantial download, and MediaForge installs no packages automatically.
 
-Select **NVIDIA CUDA**, then **Check runtime** to see the selected interpreter, installed package versions, detected Toolkit folders, driver and GPU information, and the loaded DLL path. The check initializes cuBLAS on the GPU without downloading a Whisper model. GPU generation also runs the check before downloading a model. A model can still exceed the available VRAM, so check the generation log for model-specific errors or select **CPU** to run without GPU dependencies.
+Select **NVIDIA CUDA**, then **Check runtime** to see the selected interpreter, installed package versions, detected Toolkit folders, driver and GPU information, and the loaded DLL path. The status below the buttons shows whether the selected runtime is ready. If a required library is missing, the log shows a PowerShell command for the exact Python executable in use. **Copy diagnostics** copies the latest runtime check for sharing, including environment paths and package versions. The check initializes cuBLAS on the GPU without downloading a Whisper model. GPU generation also runs the check before downloading a model. A model can still exceed the available VRAM, so check the generation log for model-specific errors or select **CPU** to run without GPU dependencies.
 
 ## Audio and output
 

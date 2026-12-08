@@ -255,6 +255,10 @@ def windows_toolkits():
     return list(dict.fromkeys(path for path in paths if path.is_dir()))
 
 
+class CudaLibraryError(RuntimeError):
+    """A required CUDA library could not be found or loaded."""
+
+
 def load_windows_library(filename, package, toolkits):
     # Load by absolute path so CTranslate2's native LoadLibrary call can reuse this module.
     paths = installed_files(package, filename)
@@ -271,8 +275,8 @@ def load_windows_library(filename, package, toolkits):
             except OSError as error:
                 errors.append(f"{path}: {error}")
     if errors:
-        raise RuntimeError(f"{filename} was found but Windows could not load it. " + " | ".join(errors))
-    raise RuntimeError(f"{filename} was not found in {package}, installed toolkits, or PATH.")
+        raise CudaLibraryError(f"{filename} was found but Windows could not load it. " + " | ".join(errors))
+    raise CudaLibraryError(f"{filename} was not found in {package}, installed toolkits, or PATH.")
 
 
 def report_nvidia():
@@ -363,6 +367,16 @@ def load_model(model_source, device, compute_type, whisper_model, local):
     return model
 
 
+def pip_install_command(*packages):
+    package_args = " ".join(packages)
+    if sys.platform == "win32":
+        executable = sys.executable.replace("'", "''")
+        return f"& '{executable}' -m pip install {package_args}"
+    import shlex
+
+    return f"{shlex.quote(sys.executable)} -m pip install {package_args}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("path", type=Path, nargs="?")
@@ -398,13 +412,19 @@ def main():
         from faster_whisper import WhisperModel
         compute_type = compute_type_for(args.device, diagnostic=args.check_runtime)
     except ImportError as error:
-        print(f"Whisper runtime unavailable. Install it in this Python environment: python -m pip install faster-whisper==1.2.1\n{error}")
+        print(f"Whisper could not start: {error}")
+        if isinstance(error, ModuleNotFoundError):
+            print("Install the Whisper runtime using this PowerShell command:" if sys.platform == "win32"
+                  else "Install the Whisper runtime using this command:")
+            print(pip_install_command("faster-whisper==1.2.1"))
+        else:
+            print("Check the Python and package versions shown above. Use 64-bit Python on Windows.")
         return 1
     except (RuntimeError, OSError, ValueError) as error:
         print(f"{args.device.upper()} runtime check failed: {error}")
-        if args.device == "cuda" and sys.platform == "win32":
-            print('For the official Windows GPU build, run in this Python environment: '
-                  'python -m pip install ctranslate2==4.9.2 nvidia-cublas-cu12')
+        if isinstance(error, CudaLibraryError):
+            print("Install the supported GPU libraries into this Python environment using PowerShell:")
+            print(pip_install_command("ctranslate2==4.9.2", "nvidia-cublas-cu12"))
         if args.device == "cuda":
             print("Select CPU to generate subtitles without any CUDA libraries.")
         return 1

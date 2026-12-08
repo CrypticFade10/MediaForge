@@ -104,5 +104,12 @@ class WindowsRuntimeTests(unittest.TestCase):
                     worker.load_windows_library(name, "nvidia-cublas-cu12", [])
 
 
+    def test_powershell_setup_command_targets_the_actual_python(self):
+        with patch.object(worker.sys, "platform", "win32"), \
+                patch.object(worker.sys, "executable", r"C:\John's Tools\python.exe"):
+            self.assertEqual(worker.pip_install_command("faster-whisper==1.2.1"),
+                             r"& 'C:\John''s Tools\python.exe' -m pip install faster-whisper==1.2.1")
+
+
 if __name__ == "__main__":
     unittest.main()

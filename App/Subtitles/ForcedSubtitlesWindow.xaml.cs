@@ -158,6 +158,30 @@ public partial class ForcedSubtitlesWindow : Window
         }
     }
 
+    private const string RuntimeHelp = "Check the selected device and Python environment before generating subtitles.";
+    private StringBuilder? runtimeReport;
+
+    private void RuntimeSettings_Changed(object sender, RoutedEventArgs e)
+    {
+        runtimeReport = null;
+        if (CopyDiagnosticsButton != null) CopyDiagnosticsButton.IsEnabled = false;
+        if (RuntimeStatusText != null) RuntimeStatusText.Text = RuntimeHelp;
+    }
+
+    private void CopyDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        if (runtimeReport == null) return;
+        try
+        {
+            Clipboard.SetText(runtimeReport.ToString());
+            StatusText.Text = "Runtime diagnostics copied.";
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            StatusText.Text = "Clipboard unavailable. Select and copy the runtime details from the log.";
+        }
+    }
+
     private string SelectedDevice => DeviceBox.SelectedIndex == 1 ? "cuda" : "cpu";
 
     private async void CheckRuntime_Click(object sender, RoutedEventArgs e) => await RunSubtitleWorkerAsync(checkOnly: true);
@@ -186,6 +210,16 @@ public partial class ForcedSubtitlesWindow : Window
         cancellation = run;
         SetBusy(true);
         LogBox.Clear();
+        bool checkingRuntime = checkOnly || device == "cuda";
+        if (checkingRuntime)
+        {
+            runtimeReport = new StringBuilder()
+                .AppendLine($"MediaForge {Assembly.GetExecutingAssembly().GetName().Version?.ToString(3)} runtime diagnostics")
+                .AppendLine($"Selected device: {(device == "cuda" ? "NVIDIA CUDA" : "CPU")}")
+                .AppendLine($"Configured Python: {python}");
+            CopyDiagnosticsButton.IsEnabled = false;
+            RuntimeStatusText.Text = "Checking runtime…";
+        }
         StatusText.Text = "Preparing subtitle tools…";
         try
         {
@@ -196,20 +230,20 @@ public partial class ForcedSubtitlesWindow : Window
             using (var file = File.Create(script))
                 resource.CopyTo(file);
 
-            if (checkOnly || device == "cuda")
+            if (checkingRuntime)
             {
                 StatusText.Text = device == "cuda" ? "Checking NVIDIA GPU runtime…" : "Checking CPU runtime…";
-                int result = await RunWorkerAsync(python, script, ["--check-runtime", "--device", device], run.Token);
-                if (result != 0)
+                int result = await RunWorkerAsync(python, script, ["--check-runtime", "--device", device], run.Token, runtimeReport);
+                runtimeReport?.AppendLine($"Runtime check exit code: {result}");
+                RuntimeStatusText.Text = result == 0
+                    ? $"{(device == "cuda" ? "NVIDIA CUDA" : "CPU")} runtime ready."
+                    : "Runtime check failed. See the log for the cause and setup instructions.";
+                if (result != 0 || checkOnly)
                 {
-                    StatusText.Text = "Runtime check failed. See the log for details.";
+                    StatusText.Text = RuntimeStatusText.Text;
                     return;
                 }
-                if (checkOnly)
-                {
-                    StatusText.Text = "Runtime check passed. See the log for details.";
-                    return;
-                }
+                checkingRuntime = false;
             }
 
             if (localModel.Length == 0) localModel = await EnsurePresetAsync(false, run.Token);
@@ -231,13 +265,24 @@ public partial class ForcedSubtitlesWindow : Window
         }
         catch (OperationCanceledException)
         {
+            if (checkingRuntime)
+            {
+                RuntimeStatusText.Text = "Runtime check cancelled.";
+                runtimeReport?.AppendLine(RuntimeStatusText.Text);
+            }
             StatusText.Text = checkOnly ? "Runtime check cancelled." : "Cancelled. Completed SRTs were kept.";
         }
         catch (Exception ex)
         {
             StatusText.Text = checkOnly ? "Unable to run the runtime check." : "Unable to run the subtitle generator.";
+            if (checkingRuntime) RuntimeStatusText.Text = "Runtime check could not start. See the log for details.";
             if (ex is Win32Exception)
-                AppendLog($"Check the Python executable setting ({python}). If a Windows Store alias cannot start, choose the full path to a working Python installation.");
+            {
+                const string advice = "Check the Python executable setting. If a Windows Store alias cannot start, choose the full path to a working Python installation.";
+                if (checkingRuntime) runtimeReport?.AppendLine(advice);
+                AppendLog(advice);
+            }
+            if (checkingRuntime) runtimeReport?.AppendLine(ex.Message);
             AppendLog(ex.Message);
         }
         finally
@@ -249,11 +294,12 @@ public partial class ForcedSubtitlesWindow : Window
             catch (UnauthorizedAccessException ex) { AppendLog(ex.Message); }
             cancellation = null;
             SetBusy(false); RefreshModelStatus();
+            CopyDiagnosticsButton.IsEnabled = runtimeReport != null;
             if (closeAfterRun) Close();
         }
     }
 
-    private async Task<int> RunWorkerAsync(string python, string script, IReadOnlyList<string> args, CancellationToken token)
+    private async Task<int> RunWorkerAsync(string python, string script, IReadOnlyList<string> args, CancellationToken token, StringBuilder? diagnostics = null)
     {
         token.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(python)
@@ -282,10 +328,17 @@ public partial class ForcedSubtitlesWindow : Window
         });
         var stderr = process.StandardError.ReadToEndAsync();
         while (await process.StandardOutput.ReadLineAsync() is string line)
+        {
+            diagnostics?.AppendLine(line);
             if (!TryShowWorkerProgress(line)) AppendLog(line);
+        }
         await process.WaitForExitAsync();
         string error = await stderr;
-        if (!string.IsNullOrWhiteSpace(error)) AppendLog(error.Trim());
+        if (!string.IsNullOrWhiteSpace(error))
+        {
+            diagnostics?.AppendLine(error.Trim());
+            AppendLog(error.Trim());
+        }
         token.ThrowIfCancellationRequested();
         return process.ExitCode;
     }
