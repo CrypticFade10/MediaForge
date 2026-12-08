@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -69,6 +70,45 @@ class ForcedSubtitlesTests(unittest.TestCase):
             ("Translating dialogue", 2, 4, 2),
             ("Translating dialogue", 4, 4, 0),
         ])
+
+
+class WindowsRuntimeTests(unittest.TestCase):
+    def test_preloads_the_python_wheel_dll_before_toolkit_paths(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            toolkit = root / "v12.8"
+            (toolkit / "bin").mkdir(parents=True)
+            name = "cublas64_12.dll"
+            wheel = root / name
+            wheel.touch()
+            (toolkit / "bin" / name).touch()
+            with patch.object(worker, "installed_files", return_value=[wheel]), \
+                    patch.object(worker.ctypes, "WinDLL", create=True) as load:
+                library, path = worker.load_windows_library(name, "nvidia-cublas-cu12", [toolkit])
+                load.assert_called_once_with(str(wheel))
+                self.assertIs(library, load.return_value)
+                self.assertEqual(path, wheel)
+
+    def test_missing_and_unloadable_libraries_have_different_diagnostics(self):
+        name = "cublas64_12.dll"
+        with patch.object(worker, "installed_files", return_value=[]), patch.dict(worker.os.environ, {"PATH": ""}):
+            with self.assertRaisesRegex(RuntimeError, "was not found"):
+                worker.load_windows_library(name, "nvidia-cublas-cu12", [])
+        with TemporaryDirectory() as folder:
+            wheel = Path(folder) / name
+            wheel.touch()
+            with patch.object(worker, "installed_files", return_value=[wheel]), \
+                    patch.dict(worker.os.environ, {"PATH": ""}), \
+                    patch.object(worker.ctypes, "WinDLL", side_effect=OSError("missing dependency"), create=True):
+                with self.assertRaisesRegex(RuntimeError, "found but Windows could not load it.*missing dependency"):
+                    worker.load_windows_library(name, "nvidia-cublas-cu12", [])
+
+
+    def test_powershell_setup_command_targets_the_actual_python(self):
+        with patch.object(worker.sys, "platform", "win32"), \
+                patch.object(worker.sys, "executable", r"C:\John's Tools\python.exe"):
+            self.assertEqual(worker.pip_install_command("faster-whisper==1.2.1"),
+                             r"& 'C:\John''s Tools\python.exe' -m pip install faster-whisper==1.2.1")
 
 
 if __name__ == "__main__":

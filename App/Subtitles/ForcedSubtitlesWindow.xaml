@@ -45,7 +45,7 @@
      </StackPanel>
     </Border>
     <TextBlock Text="Python executable"/>
-    <TextBox x:Name="PythonBox" Text="python.exe" Margin="0,6,0,6"/>
+    <TextBox x:Name="PythonBox" Text="python.exe" TextChanged="RuntimeSettings_Changed" Margin="0,6,0,6"/>
     <TextBlock Text="One-time Python setup" Foreground="{DynamicResource MutedBrush}"/>
     <TextBox Text="python -m pip install faster-whisper==1.2.1" IsReadOnly="True" Margin="0,4,0,12"/>
     <WrapPanel>
@@ -57,11 +57,17 @@
      </StackPanel>
      <StackPanel Margin="0,0,12,0">
       <TextBlock Text="Device"/>
-      <ComboBox x:Name="DeviceBox" SelectedIndex="0" Width="145" Margin="0,6,0,0">
+      <ComboBox x:Name="DeviceBox" SelectedIndex="0" SelectionChanged="RuntimeSettings_Changed" Width="145" Margin="0,6,0,0">
        <ComboBoxItem Content="CPU"/><ComboBoxItem Content="NVIDIA CUDA"/>
       </ComboBox>
      </StackPanel>
     </WrapPanel>
+    <WrapPanel Margin="0,10,0,0">
+     <Button x:Name="CheckRuntimeButton" Content="Check runtime" Click="CheckRuntime_Click"/>
+     <Button x:Name="CopyDiagnosticsButton" Content="Copy diagnostics" IsEnabled="False" Click="CopyDiagnostics_Click"/>
+    </WrapPanel>
+    <TextBlock x:Name="RuntimeStatusText" Text="Check the selected device and Python environment before generating subtitles."
+      Margin="0,5,0,0" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
     <TextBlock Margin="0,12,0,0" Text="Model download folder"/>
     <DockPanel Margin="0,6,0,0">
      <Button DockPanel.Dock="Right" Margin="8,0,0,0" Content="Choose storage…" Click="BrowseStorage_Click"/>
