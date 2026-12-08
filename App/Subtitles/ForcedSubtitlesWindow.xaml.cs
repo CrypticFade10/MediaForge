@@ -158,23 +158,30 @@ public partial class ForcedSubtitlesWindow : Window
         }
     }
 
-    private async void Start_Click(object sender, RoutedEventArgs e)
+    private string SelectedDevice => DeviceBox.SelectedIndex == 1 ? "cuda" : "cpu";
+
+    private async void CheckRuntime_Click(object sender, RoutedEventArgs e) => await RunSubtitleWorkerAsync(checkOnly: true);
+
+    private async void Start_Click(object sender, RoutedEventArgs e) => await RunSubtitleWorkerAsync(checkOnly: false);
+
+    private async Task RunSubtitleWorkerAsync(bool checkOnly)
     {
-        if (cancellation != null || audioProbe != null) return;
+        if (cancellation != null || (!checkOnly && audioProbe != null)) return;
         string input = InputBox.Text.Trim().Trim('"');
         string python = PythonBox.Text.Trim().Trim('"');
-        int track;
-        if (input.Length == 0 || python.Length == 0 ||
-            !TryGetAudioTrack(out track))
+        int track = 0;
+        if (python.Length == 0 || (!checkOnly && (input.Length == 0 || !TryGetAudioTrack(out track))))
         {
-            StatusText.Text = "Choose a video or folder, a Python executable and a valid audio track number.";
+            StatusText.Text = checkOnly ? "Choose a Python executable." :
+                "Choose a video or folder, a Python executable and a valid audio track number.";
             return;
         }
 
         string localModel = LocalModelBox.Text.Trim().Trim('"');
-        string device = DeviceBox.SelectedIndex == 1 ? "cuda" : "cpu";
+        string device = SelectedDevice;
         string targetLanguage = SelectedLanguage.Code;
-        string workDirectory = Path.Combine(WhisperModels.WorkDirectory(AppContext.BaseDirectory), "forced-subtitles-" + Guid.NewGuid().ToString("N"));
+        string workDirectory = Path.Combine(WhisperModels.WorkDirectory(AppContext.BaseDirectory),
+            "forced-subtitles-" + Guid.NewGuid().ToString("N"));
         using var run = new CancellationTokenSource();
         cancellation = run;
         SetBusy(true);
@@ -182,10 +189,6 @@ public partial class ForcedSubtitlesWindow : Window
         StatusText.Text = "Preparing subtitle tools…";
         try
         {
-            if (localModel.Length == 0) localModel = await EnsurePresetAsync(false, run.Token);
-            if (!Directory.Exists(localModel)) throw new IOException("The selected local model folder does not exist.");
-            var processor = await Task.Run(() => ToolBundle.Prepare(App.DataDirectory));
-            run.Token.ThrowIfCancellationRequested();
             Directory.CreateDirectory(workDirectory);
             string script = Path.Combine(workDirectory, "forced_subtitles.py");
             using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Tools.forced_subtitles.py")
@@ -193,52 +196,48 @@ public partial class ForcedSubtitlesWindow : Window
             using (var file = File.Create(script))
                 resource.CopyTo(file);
 
-            var start = new ProcessStartInfo(python)
+            if (checkOnly || device == "cuda")
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
-                WorkingDirectory = workDirectory
-            };
-            foreach (string argument in new[] { "-X", "utf8", "-u", script, Path.GetFullPath(input),
-                "--ffmpeg", processor.FFmpegPath, "--ffprobe", processor.FFprobePath,
-                "--work-dir", workDirectory, "--device", device,
-                "--target-language", targetLanguage,
-                "--audio-track", track.ToString(CultureInfo.InvariantCulture) })
-                start.ArgumentList.Add(argument);
-            start.ArgumentList.Add("--model-dir");
-            start.ArgumentList.Add(Path.GetFullPath(localModel));
-            start.Environment["HF_HUB_OFFLINE"] = "1";
-            start.Environment["TRANSFORMERS_OFFLINE"] = "1";
+                StatusText.Text = device == "cuda" ? "Checking NVIDIA GPU runtime…" : "Checking CPU runtime…";
+                int result = await RunWorkerAsync(python, script, ["--check-runtime", "--device", device], run.Token);
+                if (result != 0)
+                {
+                    StatusText.Text = "Runtime check failed. See the log for details.";
+                    return;
+                }
+                if (checkOnly)
+                {
+                    StatusText.Text = "Runtime check passed. See the log for details.";
+                    return;
+                }
+            }
 
-            using var process = Process.Start(start) ?? throw new IOException("Unable to start Python.");
-            using var registration = run.Token.Register(() =>
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) { }
-                catch (Win32Exception) { }
-            });
+            if (localModel.Length == 0) localModel = await EnsurePresetAsync(false, run.Token);
+            if (!Directory.Exists(localModel)) throw new IOException("The selected local model folder does not exist.");
+            var processor = await Task.Run(() => ToolBundle.Prepare(App.DataDirectory));
+            run.Token.ThrowIfCancellationRequested();
+
             StatusText.Text = "Generating subtitles…";
             WorkProgress.Visibility = Visibility.Visible;
             WorkProgress.IsIndeterminate = true;
             WorkProgressText.Visibility = Visibility.Visible;
             WorkProgressText.Text = "Starting subtitle worker…";
-            var stderr = process.StandardError.ReadToEndAsync();
-            while (await process.StandardOutput.ReadLineAsync() is string line)
-                if (!TryShowWorkerProgress(line)) AppendLog(line);
-            await process.WaitForExitAsync();
-            string error = await stderr;
-            if (!string.IsNullOrWhiteSpace(error)) AppendLog(error.Trim());
-            run.Token.ThrowIfCancellationRequested();
-            StatusText.Text = process.ExitCode == 0 ? "Finished. See the log for results." : "Finished with errors. See the log for details.";
+            int exitCode = await RunWorkerAsync(python, script, [
+                Path.GetFullPath(input), "--ffmpeg", processor.FFmpegPath, "--ffprobe", processor.FFprobePath,
+                "--work-dir", workDirectory, "--device", device, "--target-language", targetLanguage,
+                "--audio-track", track.ToString(CultureInfo.InvariantCulture), "--model-dir", Path.GetFullPath(localModel)
+            ], run.Token);
+            StatusText.Text = exitCode == 0 ? "Finished. See the log for results." : "Finished with errors. See the log for details.";
         }
-        catch (OperationCanceledException) { StatusText.Text = "Cancelled. Completed SRTs were kept."; }
+        catch (OperationCanceledException)
+        {
+            StatusText.Text = checkOnly ? "Runtime check cancelled." : "Cancelled. Completed SRTs were kept.";
+        }
         catch (Exception ex)
         {
-            StatusText.Text = "Unable to run the subtitle generator.";
+            StatusText.Text = checkOnly ? "Unable to run the runtime check." : "Unable to run the subtitle generator.";
+            if (ex is Win32Exception)
+                AppendLog($"Check the Python executable setting ({python}). If a Windows Store alias cannot start, choose the full path to a working Python installation.");
             AppendLog(ex.Message);
         }
         finally
@@ -252,6 +251,43 @@ public partial class ForcedSubtitlesWindow : Window
             SetBusy(false); RefreshModelStatus();
             if (closeAfterRun) Close();
         }
+    }
+
+    private async Task<int> RunWorkerAsync(string python, string script, IReadOnlyList<string> args, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var start = new ProcessStartInfo(python)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            WorkingDirectory = Path.GetDirectoryName(script)!
+        };
+        foreach (string argument in new[] { "-X", "utf8", "-u", script })
+            start.ArgumentList.Add(argument);
+        foreach (string argument in args)
+            start.ArgumentList.Add(argument);
+        start.Environment["HF_HUB_OFFLINE"] = "1";
+        start.Environment["TRANSFORMERS_OFFLINE"] = "1";
+
+        using var process = Process.Start(start) ?? throw new IOException("Unable to start Python.");
+        using var registration = token.Register(() =>
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            catch (Win32Exception) { }
+        });
+        var stderr = process.StandardError.ReadToEndAsync();
+        while (await process.StandardOutput.ReadLineAsync() is string line)
+            if (!TryShowWorkerProgress(line)) AppendLog(line);
+        await process.WaitForExitAsync();
+        string error = await stderr;
+        if (!string.IsNullOrWhiteSpace(error)) AppendLog(error.Trim());
+        token.ThrowIfCancellationRequested();
+        return process.ExitCode;
     }
 
     private bool TryGetAudioTrack(out int track)

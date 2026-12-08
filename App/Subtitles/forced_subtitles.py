@@ -1,11 +1,15 @@
 """Local speech detection and translation worker for the MediaForge launcher."""
 
 import argparse
+import ctypes
 from functools import cache
+from importlib import metadata
 import json
 import mmap
 import os
+import platform
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
@@ -235,35 +239,125 @@ def local_model_path(directory):
     return str(path)
 
 
-def compute_type_for(device):
+def installed_files(package, filename):
+    try:
+        distribution = metadata.distribution(package)
+    except metadata.PackageNotFoundError:
+        return []
+    return [Path(distribution.locate_file(file)) for file in distribution.files or ()
+            if file.name.casefold() == filename.casefold()]
+
+
+def windows_toolkits():
+    root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    paths = [Path(value) for name, value in os.environ.items() if name.startswith("CUDA_PATH") and value]
+    paths.extend(sorted(root.glob("v*")))
+    return list(dict.fromkeys(path for path in paths if path.is_dir()))
+
+
+def load_windows_library(filename, package, toolkits):
+    # Load by absolute path so CTranslate2's native LoadLibrary call can reuse this module.
+    paths = installed_files(package, filename)
+    paths.extend(directory / filename for toolkit in toolkits
+                 for directory in (toolkit / "bin", toolkit / "bin" / "x64"))
+    paths.extend(Path(directory.strip('"')) / filename
+                 for directory in os.environ.get("PATH", "").split(os.pathsep)
+                 if Path(directory.strip('"')).is_absolute())
+    errors = []
+    for path in dict.fromkeys(paths):
+        if path.is_file():
+            try:
+                return ctypes.WinDLL(str(path)), path
+            except OSError as error:
+                errors.append(f"{path}: {error}")
+    if errors:
+        raise RuntimeError(f"{filename} was found but Windows could not load it. " + " | ".join(errors))
+    raise RuntimeError(f"{filename} was not found in {package}, installed toolkits, or PATH.")
+
+
+def report_nvidia():
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode == 0 and result.stdout.strip():
+            print("NVIDIA GPU, driver, VRAM: " + result.stdout.strip(), flush=True)
+            return
+        if result.stderr.strip():
+            print("nvidia-smi: " + result.stderr.strip(), flush=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"nvidia-smi unavailable: {error}", flush=True)
+
+
+def report_windows_cuda():
+    report_nvidia()
+    toolkits = windows_toolkits()
+    descriptions = []
+    for path in toolkits:
+        try:
+            version = json.loads((path / "version.json").read_text(encoding="utf-8"))["cuda"]["version"]
+        except (OSError, ValueError, KeyError, TypeError):
+            version = ""
+        descriptions.append(f"{path} ({version})" if version else str(path))
+    print("CUDA Toolkit folders: " + (", ".join(descriptions) or "none detected"), flush=True)
+    for package in ("nvidia-cublas-cu12", "nvidia-cudnn-cu12"):
+        try:
+            version = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            version = "not installed"
+        print(f"{package}: {version}", flush=True)
+
+
+def check_cublas_handle(library):
+    handle = ctypes.c_void_p()
+    status = library.cublasCreate_v2(ctypes.byref(handle))
+    if status != 0:
+        raise RuntimeError(f"cuBLAS failed to initialize on the GPU (status {status}).")
+    library.cublasDestroy_v2(handle)
+
+
+def compute_type_for(device, diagnostic=False):
     if device == "cpu":
         return "int8"
 
     import ctranslate2
 
-    if ctranslate2.get_cuda_device_count() == 0:
-        raise RuntimeError("No NVIDIA CUDA device is available to CTranslate2.")
+    if sys.platform == "win32":
+        toolkits = windows_toolkits()
+        # Official 4.x Windows wheels currently use CUDA 12. A newer Toolkit
+        # may be installed alongside the versioned cuBLAS runtime wheel.
+        cublas, path = load_windows_library("cublas64_12.dll", "nvidia-cublas-cu12", toolkits)
+        if diagnostic:
+            print(f"Loaded cuBLAS: {path}", flush=True)
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", ctranslate2.__version__)
+        version = tuple(map(int, match.groups())) if match else ()
+        if version and version < (4, 6, 3):
+            cudnn_major = 9 if version >= (4, 5, 0) else 8
+            _, cudnn_path = load_windows_library(f"cudnn64_{cudnn_major}.dll", "nvidia-cudnn-cu12", toolkits)
+            if diagnostic:
+                print(f"Loaded cuDNN: {cudnn_path}", flush=True)
+
+    count = ctranslate2.get_cuda_device_count()
+    if count == 0:
+        raise RuntimeError("CTranslate2 cannot see a CUDA device. Check the NVIDIA driver and the CTranslate2 build.")
     supported = ctranslate2.get_supported_compute_types("cuda")
+    if diagnostic:
+        print(f"CTranslate2 sees {count} CUDA device(s). Compute types: {', '.join(sorted(supported))}", flush=True)
+        if sys.platform == "win32":
+            check_cublas_handle(cublas)
+            print("cuBLAS initialized on the GPU.", flush=True)
     for compute_type in ("float16", "int8_float32", "float32"):
         if compute_type in supported:
             return compute_type
     raise RuntimeError("This NVIDIA device has no supported Whisper compute type.")
 
 
-def load_model(model_source, device, whisper_model, local):
-    try:
-        compute_type = compute_type_for(device)
-        label = "local Whisper model" if local else "Whisper preset"
-        print(f"Loading {label} {model_source} on {device.upper()} ({compute_type}).", flush=True)
-        model = whisper_model(model_source, device=device, compute_type=compute_type,
-                              local_files_only=local)
-    except (RuntimeError, OSError, ValueError) as error:
-        if device == "cuda":
-            raise RuntimeError(
-                f"NVIDIA CUDA model load failed. Check the NVIDIA driver, CUDA/cuDNN libraries "
-                f"and available VRAM. Details: {error}"
-            ) from error
-        raise
+def load_model(model_source, device, compute_type, whisper_model, local):
+    label = "local Whisper model" if local else "Whisper preset"
+    print(f"Loading {label} {model_source} on {device.upper()} ({compute_type}).", flush=True)
+    model = whisper_model(model_source, device=device, compute_type=compute_type,
+                          local_files_only=local)
     if not model.model.is_multilingual:
         raise ValueError("Choose a multilingual Whisper model trained for speech translation.")
     return model
@@ -271,10 +365,11 @@ def load_model(model_source, device, whisper_model, local):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("path", type=Path)
-    parser.add_argument("--ffmpeg", required=True)
-    parser.add_argument("--ffprobe", required=True)
-    parser.add_argument("--work-dir", required=True)
+    parser.add_argument("path", type=Path, nargs="?")
+    parser.add_argument("--check-runtime", action="store_true")
+    parser.add_argument("--ffmpeg")
+    parser.add_argument("--ffprobe")
+    parser.add_argument("--work-dir")
     models = parser.add_mutually_exclusive_group()
     models.add_argument("--model", choices=["small", "medium", "large-v3"], default="medium")
     models.add_argument("--model-dir", type=Path)
@@ -286,11 +381,37 @@ def main():
     if args.audio_track < 0 or not 0 <= args.confidence <= 1:
         parser.error("Audio track must be nonnegative and confidence must be between 0 and 1.")
 
+    if not args.check_runtime and not all((args.path, args.ffmpeg, args.ffprobe, args.work_dir)):
+        parser.error("A video or folder, --ffmpeg, --ffprobe, and --work-dir are required for generation.")
+
+    if args.check_runtime:
+        print(f"Python: {sys.executable} ({platform.python_version()}, {platform.machine()})", flush=True)
+        for package in ("faster-whisper", "ctranslate2"):
+            try:
+                version = metadata.version(package)
+            except metadata.PackageNotFoundError:
+                version = "not installed"
+            print(f"{package}: {version}", flush=True)
+        if args.device == "cuda" and sys.platform == "win32":
+            report_windows_cuda()
     try:
         from faster_whisper import WhisperModel
+        compute_type = compute_type_for(args.device, diagnostic=args.check_runtime)
     except ImportError as error:
-        print(f"Whisper runtime unavailable. Install it with: python -m pip install faster-whisper==1.2.1\n{error}")
+        print(f"Whisper runtime unavailable. Install it in this Python environment: python -m pip install faster-whisper==1.2.1\n{error}")
         return 1
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"{args.device.upper()} runtime check failed: {error}")
+        if args.device == "cuda" and sys.platform == "win32":
+            print('For the official Windows GPU build, run in this Python environment: '
+                  'python -m pip install ctranslate2==4.9.2 nvidia-cublas-cu12')
+        if args.device == "cuda":
+            print("Select CPU to generate subtitles without any CUDA libraries.")
+        return 1
+
+    if args.check_runtime:
+        print(f"{args.device.upper()} runtime ready ({compute_type}).", flush=True)
+        return 0
 
     try:
         source = local_model_path(args.model_dir) if args.model_dir else args.model
@@ -307,7 +428,7 @@ def main():
             raise model_error
         if model is None:
             try:
-                model = load_model(source, args.device, WhisperModel, local=args.model_dir is not None)
+                model = load_model(source, args.device, compute_type, WhisperModel, local=args.model_dir is not None)
             except Exception as error:
                 model_error = error
                 raise
@@ -348,6 +469,8 @@ def main():
         except Exception as error:
             failed += 1
             print(f"Failed: {error}", flush=True)
+            if args.device == "cuda":
+                print("Use Check runtime to validate GPU libraries, or try CPU if GPU inference fails.", flush=True)
     print(f"Completed: {created} created, {skipped} skipped, {no_cues} without cues, {failed} failed.")
     return int(failed > 0)
 

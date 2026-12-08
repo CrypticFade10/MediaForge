@@ -51,11 +51,19 @@ Select a complete model folder with **Choose model…**, including models you al
 
 Use a **multilingual Whisper model in CTranslate2 (faster-whisper) format** that supports speech-to-English translation. A raw PyTorch, Safetensors or Whisper.cpp GGML/GGUF checkpoint needs a compatible CTranslate2 export. English-only and transcription-only models such as Whisper Turbo are unsuitable for this translation workflow. Local model selection uses the supplied files without downloading weights.
 
-## NVIDIA hardware acceleration
+## NVIDIA hardware acceleration on Windows
 
-Set **Device** to **NVIDIA CUDA** to use the GPU for Whisper language identification and translation, with either a preset or a local model. FFmpeg audio extraction and Silero speech detection still run on the CPU. Use compatible NVIDIA drivers and the CUDA/cuBLAS and cuDNN versions required by your installed CTranslate2 build. See the [faster-whisper GPU setup](https://github.com/SYSTRAN/faster-whisper/tree/v1.2.1#gpu).
+**CPU** uses no CUDA Toolkit or NVIDIA libraries. The Media Integrity Checker's Windows hardware decoding uses Direct3D 11 Video Acceleration independently of the subtitle engine.
 
-The log shows the chosen device and compute type. CUDA uses FP16 when supported, then checks INT8 with FP32 and FP32. If the CUDA model cannot load, check the logged error for details. Select CPU explicitly to run without CUDA.
+For **NVIDIA CUDA**, keep your current NVIDIA driver and Toolkit, if installed. The official CTranslate2 Windows wheel uses CUDA 12 cuBLAS libraries. Those libraries can be installed in the same Python environment as faster-whisper without installing a second Toolkit:
+
+```powershell
+python -m pip install ctranslate2==4.9.2 nvidia-cublas-cu12
+```
+
+This CTranslate2 version uses its own CUDA convolution for Whisper and does not require a separate cuDNN package. MediaForge checks for the NVIDIA Python package and can also use compatible DLLs from an installed Toolkit or PATH. Run the command with the interpreter configured in **Python executable**. The cuBLAS wheel is a substantial download, and MediaForge installs no packages automatically.
+
+Select **NVIDIA CUDA**, then **Check runtime** to see the selected interpreter, installed package versions, detected Toolkit folders, driver and GPU information, and the loaded DLL path. The check initializes cuBLAS on the GPU without downloading a Whisper model. GPU generation also runs the check before downloading a model. A model can still exceed the available VRAM, so check the generation log for model-specific errors or select **CPU** to run without GPU dependencies.
 
 ## Audio and output
 
