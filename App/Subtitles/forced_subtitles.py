@@ -99,14 +99,17 @@ def progress_counter(report, stage, total):
     return update
 
 
-def find_dialogue(audio, spans, model, confidence, target_language, report):
+def find_dialogue(audio, spans, model, confidence, target_language, report, *, recovery=False,
+                  hints=(), models=None):
     candidates = []
     uncertain = 0
-    update = progress_counter(report, "Identifying speech languages", len(spans))
+    stage = "Recovery: identifying speech languages" if recovery else "Identifying speech languages"
+    update = progress_counter(report, stage, len(spans))
     for index, (start, end) in enumerate(spans, 1):
-        clip = audio[start:end]
+        clip = candidate_audio(audio[start:end], recovery)
         language, probability, _ = model.detect_language(audio=clip)
-        if probability < confidence:
+        threshold = min(confidence, max(0.45, confidence - 0.12)) if language in hints else confidence
+        if probability < threshold:
             uncertain += 1
         elif language != target_language:
             candidates.append((start, end, language))
@@ -114,23 +117,29 @@ def find_dialogue(audio, spans, model, confidence, target_language, report):
 
     if uncertain:
         print(f"Skipped {uncertain} speech segments with uncertain language.", flush=True)
-    print(f"Pass 2: translating {len(candidates)} segment(s) to {target_language}.", flush=True)
+    print(f"{stage}: {len(candidates)} regions to translate into {target_language}.", flush=True)
     if not candidates:
         return
     if target_language != "en":
         report("Preparing text translation")
     translate_text = load_text_translator(target_language)
-    update = progress_counter(report, "Translating dialogue", len(candidates))
+    stage = "Recovery: translating dialogue" if recovery else "Translating dialogue"
+    if models is not None:
+        candidates.sort(key=lambda item: str(models.source_for(item[2])))
+    update = progress_counter(report, stage, len(candidates))
     for index, (start, end, language) in enumerate(candidates, 1):
-        clip = audio[start:end]
+        clip = candidate_audio(audio[start:end], recovery)
         # Whisper translates into English. English speech only needs transcription.
-        segments, _ = model.transcribe(
+        translator = models(language) if models is not None else model
+        segments, _ = translator.transcribe(
             clip, language=language, task="transcribe" if language == "en" else "translate",
             condition_on_previous_text=False,
             beam_size=5, vad_filter=False, log_progress=False,
         )
         clip_length = len(clip) / SAMPLE_RATE
         for segment in segments:
+            if recovery and (segment.no_speech_prob > 0.55 or segment.avg_logprob < -0.85):
+                continue
             text = " ".join(segment.text.split())
             cue_start = max(0.0, segment.start)
             cue_end = min(clip_length, segment.end)
@@ -169,25 +178,85 @@ def write_srt(output, cues):
             temporary.unlink(missing_ok=True)
 
 
-def speech_spans(audio, get_speech_timestamps, options, report):
-    # Limit the VAD working set while retaining the original media timeline.
+def candidate_audio(clip, recovery):
+    if recovery:
+        peak = float(abs(clip).max())
+        if 0 < peak < 0.25:
+            return clip * min(4, 0.25 / peak)
+    return clip
+
+
+def speech_spans(audio, get_speech_timestamps, options, report, *, recovery_label=None):
     block_size = 180 * SAMPLE_RATE
+    overlap = 2 * SAMPLE_RATE
     blocks = range(0, len(audio), block_size)
-    update = progress_counter(report, "Finding speech", len(blocks))
+    stage = f"{recovery_label}: finding quiet speech" if recovery_label else "Finding speech"
+    update = progress_counter(report, stage, len(blocks))
     for index, begin in enumerate(blocks, 1):
-        block = audio[begin:begin + block_size]
-        for span in get_speech_timestamps(block, options):
-            yield begin + span["start"], begin + span["end"]
+        left = max(0, begin - overlap)
+        right = min(len(audio), begin + block_size + overlap)
+        for span in get_speech_timestamps(audio[left:right], options):
+            start, end = left + span["start"], left + span["end"]
+            # Overlap across block boundaries, but only process each region once
+            # per block owner. Slightly different regions can still be deduplicated.
+            if begin <= (start + end) // 2 < begin + block_size:
+                yield start, end
         update(index)
 
 
-def process_video(path, output, args, get_model, report):
+def recovery_windows(spans, pass_index=0):
+    width = (3, 2, 4)[pass_index] * SAMPLE_RATE
+    step = width // 2
+    minimum_end = SAMPLE_RATE // 2
+    for start, end in spans:
+        while end - start > width + minimum_end:
+            yield start, start + width
+            start += step
+        yield start, end
+
+
+def reference_cues(path, streams, duration, args, report):
+    from subtitle_sources import merge_cues, online_reference, read_reference, read_srt
+
+    cues = read_reference(args.reference_srt, duration) if args.reference_srt else []
+    if cues:
+        print(f"Loaded {len(cues)} cues from the chosen reference SRT.", flush=True)
+    tags = LANGUAGE_TAGS.get(args.target_language, set()) | {args.target_language}
+    for stream in streams:
+        disposition = stream.get("disposition", {})
+        if (stream.get("codec_type") != "subtitle" or not disposition.get("forced")
+                or disposition.get("hearing_impaired") or stream_language(stream) not in tags):
+            continue
+        if stream.get("codec_name") not in {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}:
+            print("An embedded forced subtitle track uses image subtitles. Continuing with other sources.", flush=True)
+            continue
+        try:
+            data = run_tool([args.ffmpeg, "-nostdin", "-v", "error", "-copyts", "-start_at_zero", "-i", str(path),
+                             "-map", f"0:{stream['index']}", "-f", "srt", "pipe:1"])
+            embedded = read_srt(data, duration, "embedded SRT")
+            if embedded:
+                print(f"Found {len(embedded)} embedded forced subtitle cues.", flush=True)
+                cues = merge_cues(cues, embedded)
+                break
+        except (OSError, ValueError) as error:
+            print(f"Could not read the embedded forced subtitle track: {error}", flush=True)
+    if args.online:
+        report("Searching OpenSubtitles")
+        online = online_reference(path, duration, args.target_language, args.title_id,
+                                  args.subtitle_api_key, lambda line: print(line, flush=True))
+        cues = merge_cues(cues, online)
+    return cues
+
+
+def process_video(path, output, args, models, report):
     import numpy as np
     from faster_whisper.vad import VadOptions, get_speech_timestamps
+    from subtitle_sources import merge_cues
 
-    streams = json.loads(run_tool([
-        args.ffprobe, "-v", "error", "-select_streams", "a", "-show_streams", "-of", "json", str(path),
+    all_streams = json.loads(run_tool([
+        args.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(path),
     ])).get("streams", [])
+    streams = [stream for stream in all_streams if stream.get("codec_type") == "audio"]
     track = choose_audio(streams, args.audio_track, args.target_language)
     print(f"Decoding audio track {streams.index(track) + 1} ({stream_language(track) or 'untagged'}).", flush=True)
     pcm = Path(args.work_dir) / "audio.f32"
@@ -202,29 +271,53 @@ def process_video(path, output, args, get_model, report):
         if pcm.stat().st_size == 0:
             print("No audio samples.", flush=True)
             return False
-        print("Pass 1: detecting speech and identifying its language.", flush=True)
         with pcm.open("rb") as file:
             with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
                 audio = np.ndarray(shape=(len(mapped) // 4,), dtype="<f4", buffer=mapped)
+                cues = reference_cues(path, all_streams, len(audio) / SAMPLE_RATE, args, report)
+                references = len(cues)
                 options = VadOptions(min_speech_duration_ms=200, min_silence_duration_ms=300,
                                      max_speech_duration_s=6, speech_pad_ms=100)
                 spans = list(speech_spans(audio, get_speech_timestamps, options, report))
-                cues = []
                 if spans:
                     report("Preparing speech model")
-                    cues = list(find_dialogue(audio, spans, get_model(), args.confidence,
-                                              args.target_language, report))
+                    primary = list(find_dialogue(audio, spans, models(), args.confidence,
+                                                 args.target_language, report, hints=args.hints, models=models))
+                    cues = merge_cues(cues, primary) if cues else sorted(primary)
+                generated = len(cues) - references
+                recovered = 0
+                seen = set()
+                for pass_index in range(args.recovery_passes):
+                    label = f"Recovery {pass_index + 1}/{args.recovery_passes}"
+
+                    def report_recovery(stage, *details):
+                        report(f"{label}: {stage.removeprefix('Recovery: ')}", *details)
+
+                    sensitive = VadOptions(threshold=(0.35, 0.30, 0.40)[pass_index],
+                                           min_speech_duration_ms=100, min_silence_duration_ms=150,
+                                           max_speech_duration_s=8, speech_pad_ms=140 + 30 * pass_index)
+                    speech = speech_spans(audio, get_speech_timestamps, sensitive, report, recovery_label=label)
+                    windows = [item for item in dict.fromkeys(recovery_windows(speech, pass_index)) if item not in seen]
+                    seen.update(windows)
+                    if windows:
+                        report(f"{label}: preparing model")
+                        confidence = min(args.confidence, max(0.5, args.confidence - 0.1))
+                        secondary = find_dialogue(audio, windows, models(), confidence, args.target_language,
+                                                  report_recovery, recovery=True, hints=args.hints, models=models)
+                        before = len(cues)
+                        cues = merge_cues(cues, secondary)
+                        recovered += len(cues) - before
+                        print(f"{label} added {len(cues) - before} cues.", flush=True)
                 del audio
     finally:
         pcm.unlink(missing_ok=True)
 
     if not cues:
-        print("No confident foreign-language cues found.", flush=True)
+        print("No usable forced subtitle cues found.", flush=True)
         return False
     report("Writing SRT")
-    write_srt(output, sorted(cues))
-    languages = ", ".join(sorted({language for _, _, _, language in cues}))
-    print(f"Created {output} ({len(cues)} cues; detected languages: {languages}).", flush=True)
+    write_srt(output, cues)
+    print(f"Created {output}: {references} reference, {generated} initial scan, {recovered} recovery cues.", flush=True)
     return True
 
 
@@ -367,6 +460,38 @@ def load_model(model_source, device, compute_type, whisper_model, local):
     return model
 
 
+class SpeechModels:
+    def __init__(self, base, overrides, load, *, base_local):
+        self.base = base
+        self.overrides = overrides
+        self.load = load
+        self.base_local = base_local
+        self.active = None
+        self.active_source = None
+        self.failures = {}
+
+    def source_for(self, language):
+        return self.overrides.get(language, self.base)
+
+    def __call__(self, language=None):
+        source = self.source_for(language)
+        if source in self.failures:
+            raise self.failures[source]
+        if source != self.active_source:
+            if self.active is not None:
+                self.active.model.unload_model()
+                self.active = self.active_source = None
+            if source != self.base:
+                print(f"Switching to the translation model for {language}.", flush=True)
+            try:
+                self.active = self.load(source, self.base_local or source != self.base)
+            except Exception as error:
+                self.failures[source] = error
+                raise
+            self.active_source = source
+        return self.active
+
+
 def pip_install_command(*packages):
     package_args = " ".join(packages)
     if sys.platform == "win32":
@@ -385,12 +510,19 @@ def main():
     parser.add_argument("--ffprobe")
     parser.add_argument("--work-dir")
     models = parser.add_mutually_exclusive_group()
-    models.add_argument("--model", choices=["small", "medium", "large-v3"], default="medium")
+    models.add_argument("--model", choices=["tiny", "base", "small", "medium", "large-v2", "large-v3"], default="medium")
     models.add_argument("--model-dir", type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--audio-track", type=int, default=0)
     parser.add_argument("--target-language", choices=sorted(LANGUAGE_TAGS), default="en")
     parser.add_argument("--confidence", type=float, default=0.65)
+    parser.add_argument("--recovery-passes", type=int, choices=range(4), default=2)
+    parser.add_argument("--language-hints", default="")
+    parser.add_argument("--language-model", action="append", default=[], metavar="LANGUAGE=FOLDER")
+    parser.add_argument("--online", action="store_true")
+    parser.add_argument("--title-id", default="")
+    parser.add_argument("--reference-srt", type=Path)
+    parser.add_argument("--enhanced-copy", action="store_true")
     args = parser.parse_args()
     if args.audio_track < 0 or not 0 <= args.confidence <= 1:
         parser.error("Audio track must be nonnegative and confidence must be between 0 and 1.")
@@ -439,25 +571,39 @@ def main():
         print(error)
         return 1
 
-    model = None
-    model_error = None
-
-    def get_model():
-        nonlocal model, model_error
-        if model_error is not None:
-            raise model_error
-        if model is None:
-            try:
-                model = load_model(source, args.device, compute_type, WhisperModel, local=args.model_dir is not None)
-            except Exception as error:
-                model_error = error
-                raise
-        return model
+    args.hints = {code for code in args.language_hints.casefold().replace(",", " ").split()}
+    if any(not re.fullmatch(r"[a-z]{2,3}", code) for code in args.hints):
+        parser.error("Language hints must use two- or three-letter language codes.")
+    try:
+        overrides = {}
+        for rule in args.language_model:
+            code, separator, folder = rule.partition("=")
+            code = code.strip().casefold()
+            if not separator or not folder.strip() or not re.fullmatch(r"[a-z]{2,3}", code) or code in overrides:
+                raise ValueError("Use one language model folder per code, for example de=C:/Models/German.")
+            overrides[code] = local_model_path(Path(folder))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    models = SpeechModels(source, overrides, lambda path, local:
+                          load_model(path, args.device, compute_type, WhisperModel, local),
+                          base_local=args.model_dir is not None)
 
     root = args.path.resolve()
     if not root.exists():
         print(f"Path unavailable: {root}")
         return 1
+    from subtitle_sources import title_parameters
+
+    if root.is_dir() and (args.reference_srt or args.title_id):
+        parser.error("A manual title ID or reference SRT can only be used with a single video.")
+    if args.online:
+        args.subtitle_api_key = os.environ.get("OPENSUBTITLES_API_KEY", "").strip()
+        if not args.subtitle_api_key:
+            parser.error("Online search requires an OpenSubtitles API key.")
+        try:
+            title_parameters(root.stem, args.title_id)
+        except ValueError as error:
+            parser.error(str(error))
     paths = [root] if root.is_file() else sorted(
         path for path in root.rglob("*") if path.suffix.lower() in VIDEO_EXTENSIONS and path.is_file()
     )
@@ -474,12 +620,14 @@ def main():
             }), flush=True)
 
         output = path.with_suffix(f".{args.target_language}.forced.srt")
+        if output.exists() and args.enhanced_copy:
+            output = path.with_suffix(f".enhanced.{args.target_language}.forced.srt")
         print(f"[{index}/{len(paths)}] {path}", flush=True)
         report("Checking video")
         try:
             if output.exists():
                 raise FileExistsError(output)
-            if process_video(path, output, args, get_model, report):
+            if process_video(path, output, args, models, report):
                 created += 1
             else:
                 no_cues += 1

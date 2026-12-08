@@ -12,9 +12,9 @@ public sealed record InstalledModel(string Directory, ModelManifest Manifest);
 
 public static class WhisperModels
 {
-    public static IReadOnlyList<string> Presets { get; } = Array.AsReadOnly(new[] { "small", "medium", "large-v3" });
+    public static IReadOnlyList<string> Presets { get; } = Array.AsReadOnly(new[] { "tiny", "base", "small", "medium", "large-v2", "large-v3" });
     public static string Repository(string preset) => Presets.Contains(preset, StringComparer.Ordinal)
-        ? "Systran/faster-whisper-" + preset : throw new ArgumentException("Choose small, medium or large-v3.", nameof(preset));
+        ? "Systran/faster-whisper-" + preset : throw new ArgumentException("Choose a supported multilingual Whisper preset.", nameof(preset));
     public static string DefaultModelsDirectory(string executableDirectory) => Path.Combine(executableDirectory, "MediaForge-Data", "models");
     public static string WorkDirectory(string executableDirectory) => Path.Combine(executableDirectory, "MediaForge-Data", "work");
     internal static bool AllowedFile(string name) => name is "model.bin" or "config.json" or "tokenizer.json" or "preprocessor_config.json" or "vocabulary.json" or "vocabulary.txt";

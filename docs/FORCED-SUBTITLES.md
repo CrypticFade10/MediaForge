@@ -12,7 +12,7 @@ python -m pip install faster-whisper==1.2.1
 
 In MediaForge, open **Forced Subtitle Generator**. Set **Python executable** to the same interpreter. The default is `python.exe` on PATH. It also accepts a full path to a virtual environment's `Scripts\python.exe`.
 
-Choose a preset and select **Download selected model** to install it directly in MediaForge. No video or Python installation is needed for the download itself. Alternatively, **Generate forced SRT** downloads a missing preset automatically before starting the Python worker. Downloads show the current file, downloaded bytes and percentage, and can be cancelled with **Cancel**. Small, Medium and Large v3 are multilingual CTranslate2 Whisper models; downloads may use several GB of disk space. Medium remains the default.
+Choose a preset and select **Download selected model** to install it directly in MediaForge. No video or Python installation is needed for the download itself. Alternatively, **Generate forced SRT** downloads a missing preset automatically before starting the Python worker. Downloads show the current file, downloaded bytes and percentage, and can be cancelled with **Cancel**. Tiny, Base, Small, Medium, Large v2 and Large v3 are multilingual CTranslate2 Whisper models; downloads may use several GB of disk space. Medium remains the default.
 
 After a model is downloaded, choose a video or folder and select **Generate forced SRT**. Try a single film first. CPU is the default. Inference runs on your machine, and media and audio stay local. Python and faster-whisper are still required for inference, as described above; installing a model does not install that runtime.
 
@@ -71,9 +71,25 @@ Select **NVIDIA CUDA**, then **Check runtime** to see the selected interpreter, 
 - **0 — Automatic** prefers a track tagged with the preferred subtitle language, prioritizing regular dialogue over commentary and then the default flag. If no tag matches, it uses the only audio track or a single non-commentary default track. Select a track explicitly for ambiguous files. For a folder, `0` makes this decision separately for each video. A number selects that 1-based audio track for every video in the folder.
 - The first pass identifies the language of each short speech segment independently. The second pass translates confident speech in other languages, keeps the original timestamps, and merges the results into one ordered SRT.
 - The progress display shows the current video out of the batch, the active stage, and the percentage and estimated time remaining for stages with measurable progress. The estimate updates as work finishes and varies with the audio and model speed.
-- Existing sidecars with the exact output name are skipped, and videos are opened read-only. A video with no usable foreign-language cues gets no new sidecar. The log reports the languages found and any errors. The destination folder must be writable.
+- Existing sidecars with the exact output name are skipped, and videos are opened read-only. A video with no usable forced cues gets no new sidecar. The log reports the scan results and any errors. The destination folder must be writable.
 - Temporary decoded audio uses about 230 MB of local disk per hour of video. Cancel stops the current worker and keeps completed SRTs.
 - Subtitle playback and automatic selection depend on your player. Sidecar filenames include the selected language code and the forced tag.
+
+## Recover more dialogue
+
+**Extra recovery passes** defaults to two. Choose zero to three extra scans. Recovery varies speech sensitivity, padding and overlapping window lengths, so quiet dialogue and short language switches have more chances to be recognised. It filters uncertain model output and removes overlapping duplicates. Extra passes take longer. The log reports how many cues came from references, the initial scan and recovery.
+
+Enter optional language hints such as `de, it` when you expect German and Italian on an English track. Hints lower the acceptance threshold for those languages when Whisper detects them. Speech already in the output language is still skipped.
+
+Under **Translation models by spoken language**, enter one assignment per line, such as `de=large-v3` and `it=large-v2`, or point a language at a compatible local folder, such as `de=C:\Models\German`. Missing presets download automatically. The main model detects speech languages, and MediaForge groups translation work by assigned model and unloads the previous model before switching. The built-in presets are multilingual. A custom model must support Whisper speech translation and use the CTranslate2 format.
+
+MediaForge also reads embedded forced text subtitle tracks tagged for your output language. In **Optional subtitle sources**, you can choose a timed forced SRT in the output language for an individual video. Check that its timing matches your copy. To revisit a video with an existing forced SRT, enable **Save an enhanced copy if a forced SRT already exists**. MediaForge writes a separate file such as `Film.enhanced.en.forced.srt` and preserves the previous SRT.
+
+## OpenSubtitles lookup
+
+Open online lookup in **Optional subtitle sources** and enter an [OpenSubtitles.com API key](https://www.opensubtitles.com/en/consumers). The app uses the key for this session, or reads `OPENSUBTITLES_API_KEY` from the environment. The provider applies its anonymous download quota. Online lookup sends a video fingerprint and title IDs when applicable. Your filenames, paths and media stay on your computer.
+
+If a forced subtitle matches the exact video fingerprint, MediaForge merges those cues automatically. If there is no usable exact match, it can look up title matches using a filename tag such as `{tmdb-603}`, `[tmdbid=603]` or `tt0133093`. For a single video you can enter a numeric TMDB ID or an IMDb ID beginning with `tt`. With series IDs in filenames, use `S01E02` naming to identify the episode. A manually entered ID should identify the movie or episode directly. Title-only matches are listed in the log. After checking the timing, you can use one as the timed SRT reference.
 
 ## Review the result
 
