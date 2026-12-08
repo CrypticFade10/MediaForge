@@ -8,6 +8,7 @@ using System.IO;
 using System.Reflection;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -27,6 +28,7 @@ public partial class ForcedSubtitlesWindow : Window
     {
         this.context = context;
         InitializeComponent();
+        LoadPreferences();
         ModelStorageBox.Text = WhisperModels.DefaultModelsDirectory(AppContext.BaseDirectory);
         RefreshModelStatus();
         Closing += OnClosing;
@@ -64,12 +66,12 @@ public partial class ForcedSubtitlesWindow : Window
 
     private Progress<ModelDownloadProgress> DownloadUpdates() => new(p =>
     {
-        DownloadProgress.Visibility = Visibility.Visible;
-        DownloadProgressText.Visibility = Visibility.Visible;
-        DownloadProgress.IsIndeterminate = p.Percent == null;
-        DownloadProgress.Value = p.Percent ?? 0;
+        WorkProgress.Visibility = Visibility.Visible;
+        WorkProgressText.Visibility = Visibility.Visible;
+        WorkProgress.IsIndeterminate = p.Percent == null;
+        WorkProgress.Value = p.Percent ?? 0;
         string size = p.TotalBytes > 0 ? $" — {p.ReceivedBytes / 1048576d:N1} / {p.TotalBytes / 1048576d:N1} MiB ({p.Percent:N0}%)" : "";
-        DownloadProgressText.Text = p.Stage + ": " + p.File + size;
+        WorkProgressText.Text = p.Stage + ": " + p.File + size;
         StatusText.Text = p.Stage + "…";
     });
 
@@ -87,9 +89,9 @@ public partial class ForcedSubtitlesWindow : Window
 
     private void SetBusy(bool busy)
     {
-        OptionsPanel.IsEnabled = !busy; StartButton.IsEnabled = !busy; CancelButton.IsEnabled = busy;
-        if (!busy) DownloadProgress.IsIndeterminate = false;
-        if (busy) { DownloadProgress.Visibility = Visibility.Collapsed; DownloadProgressText.Visibility = Visibility.Collapsed; }
+        OptionsPanel.IsEnabled = !busy; StartButton.IsEnabled = !busy && audioProbe == null; CancelButton.IsEnabled = busy;
+        if (!busy) WorkProgress.IsIndeterminate = false;
+        if (busy) { WorkProgress.Visibility = Visibility.Collapsed; WorkProgressText.Visibility = Visibility.Collapsed; }
     }
 
     private async void DownloadModel_Click(object sender, RoutedEventArgs e)
@@ -158,11 +160,12 @@ public partial class ForcedSubtitlesWindow : Window
 
     private async void Start_Click(object sender, RoutedEventArgs e)
     {
-        if (cancellation != null) return;
+        if (cancellation != null || audioProbe != null) return;
         string input = InputBox.Text.Trim().Trim('"');
         string python = PythonBox.Text.Trim().Trim('"');
+        int track;
         if (input.Length == 0 || python.Length == 0 ||
-            !int.TryParse(TrackBox.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int track))
+            !TryGetAudioTrack(out track))
         {
             StatusText.Text = "Choose a video or folder, a Python executable and a valid audio track number.";
             return;
@@ -170,6 +173,7 @@ public partial class ForcedSubtitlesWindow : Window
 
         string localModel = LocalModelBox.Text.Trim().Trim('"');
         string device = DeviceBox.SelectedIndex == 1 ? "cuda" : "cpu";
+        string targetLanguage = SelectedLanguage.Code;
         string workDirectory = Path.Combine(WhisperModels.WorkDirectory(AppContext.BaseDirectory), "forced-subtitles-" + Guid.NewGuid().ToString("N"));
         using var run = new CancellationTokenSource();
         cancellation = run;
@@ -180,7 +184,7 @@ public partial class ForcedSubtitlesWindow : Window
         {
             if (localModel.Length == 0) localModel = await EnsurePresetAsync(false, run.Token);
             if (!Directory.Exists(localModel)) throw new IOException("The selected local model folder does not exist.");
-            string ffmpeg = await Task.Run(() => ToolBundle.Prepare(App.DataDirectory).FFmpegPath);
+            var processor = await Task.Run(() => ToolBundle.Prepare(App.DataDirectory));
             run.Token.ThrowIfCancellationRequested();
             Directory.CreateDirectory(workDirectory);
             string script = Path.Combine(workDirectory, "forced_subtitles.py");
@@ -200,8 +204,9 @@ public partial class ForcedSubtitlesWindow : Window
                 WorkingDirectory = workDirectory
             };
             foreach (string argument in new[] { "-X", "utf8", "-u", script, Path.GetFullPath(input),
-                "--ffmpeg", ffmpeg, "--ffprobe", Path.Combine(Path.GetDirectoryName(ffmpeg)!, "ffprobe.exe"),
+                "--ffmpeg", processor.FFmpegPath, "--ffprobe", processor.FFprobePath,
                 "--work-dir", workDirectory, "--device", device,
+                "--target-language", targetLanguage,
                 "--audio-track", track.ToString(CultureInfo.InvariantCulture) })
                 start.ArgumentList.Add(argument);
             start.ArgumentList.Add("--model-dir");
@@ -217,9 +222,13 @@ public partial class ForcedSubtitlesWindow : Window
                 catch (Win32Exception) { }
             });
             StatusText.Text = "Generating subtitles…";
+            WorkProgress.Visibility = Visibility.Visible;
+            WorkProgress.IsIndeterminate = true;
+            WorkProgressText.Visibility = Visibility.Visible;
+            WorkProgressText.Text = "Starting subtitle worker…";
             var stderr = process.StandardError.ReadToEndAsync();
             while (await process.StandardOutput.ReadLineAsync() is string line)
-                AppendLog(line);
+                if (!TryShowWorkerProgress(line)) AppendLog(line);
             await process.WaitForExitAsync();
             string error = await stderr;
             if (!string.IsNullOrWhiteSpace(error)) AppendLog(error.Trim());
@@ -234,6 +243,8 @@ public partial class ForcedSubtitlesWindow : Window
         }
         finally
         {
+            WorkProgress.Visibility = Visibility.Collapsed;
+            WorkProgressText.Visibility = Visibility.Collapsed;
             try { if (Directory.Exists(workDirectory)) Directory.Delete(workDirectory, recursive: true); }
             catch (IOException ex) { AppendLog(ex.Message); }
             catch (UnauthorizedAccessException ex) { AppendLog(ex.Message); }
@@ -241,6 +252,54 @@ public partial class ForcedSubtitlesWindow : Window
             SetBusy(false); RefreshModelStatus();
             if (closeAfterRun) Close();
         }
+    }
+
+    private bool TryGetAudioTrack(out int track)
+    {
+        if (AudioTracksBox.SelectedValue is int selected)
+        {
+            track = selected;
+            return true;
+        }
+        return int.TryParse(TrackBox.Text, NumberStyles.None, CultureInfo.InvariantCulture, out track);
+    }
+
+    private bool TryShowWorkerProgress(string line)
+    {
+        const string prefix = "MEDIAFORGE_PROGRESS ";
+        if (!line.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        try
+        {
+            using var json = JsonDocument.Parse(line[prefix.Length..]);
+            var item = json.RootElement;
+            string message = $"Video {item.GetProperty("file").GetInt32()} of {item.GetProperty("files").GetInt32()} · {item.GetProperty("stage").GetString()}";
+            var total = item.GetProperty("total");
+            bool measurable = total.ValueKind == JsonValueKind.Number && total.GetInt32() > 0;
+            WorkProgress.IsIndeterminate = !measurable;
+            if (measurable)
+            {
+                int count = total.GetInt32();
+                int complete = item.GetProperty("completed").GetInt32();
+                double percent = complete * 100d / count;
+                WorkProgress.Value = percent;
+                message += $" · {complete:N0}/{count:N0} ({percent:N0}%)";
+                var eta = item.GetProperty("eta");
+                if (eta.ValueKind == JsonValueKind.Number && complete < count)
+                {
+                    var remaining = TimeSpan.FromSeconds(Math.Clamp(Math.Ceiling(eta.GetDouble()), 0, 365 * 86400));
+                    string duration = remaining.TotalHours >= 1
+                        ? $"{(int)remaining.TotalHours}h {remaining.Minutes:D2}m"
+                        : $"{remaining.Minutes}m {remaining.Seconds:D2}s";
+                    message += $" · About {duration} left in this stage";
+                }
+            }
+            WorkProgressText.Text = message;
+            return true;
+        }
+        catch (JsonException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (KeyNotFoundException) { return false; }
+        catch (FormatException) { return false; }
     }
 
     private void AppendLog(string line)
@@ -257,6 +316,7 @@ public partial class ForcedSubtitlesWindow : Window
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
+        audioProbe?.Cancel();
         if (cancellation == null) return;
         e.Cancel = true;
         closeAfterRun = true;

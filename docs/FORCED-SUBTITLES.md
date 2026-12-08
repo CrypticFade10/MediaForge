@@ -1,6 +1,6 @@
 # Forced Subtitle Generator
 
-MediaForge scans an English audio track for foreign-language speech and writes an English sidecar such as `Cars 2.en.forced.srt`. It can combine Italian, Japanese and other languages supported by the multilingual Whisper model in the same file. The module works on a video or recursively on a folder, including Windows-accessible network shares.
+MediaForge checks short stretches of speech on the selected audio track and translates dialogue in other languages into one forced SRT. Choose the language you normally watch in under **Preferences** and select **Save preference** to make it the default. English is selected on a fresh installation. For example, with English selected, separate French, Italian and German lines on the same soundtrack produce English cues in `Cars 2.en.forced.srt`. English speech is omitted. The module works on a video or recursively on a folder, including Windows-accessible network shares.
 
 ## Setup
 
@@ -15,6 +15,18 @@ In MediaForge, open **Forced Subtitle Generator**. Set **Python executable** to 
 Choose a preset and select **Download selected model** to install it directly in MediaForge. No video or Python installation is needed for the download itself. Alternatively, **Generate forced SRT** downloads a missing preset automatically before starting the Python worker. Downloads show the current file, downloaded bytes and percentage, and can be cancelled with **Cancel**. Small, Medium and Large v3 are multilingual CTranslate2 Whisper models; downloads may use several GB of disk space. Medium remains the default.
 
 After a model is downloaded, choose a video or folder and select **Generate forced SRT**. Try a single film first. CPU is the default. Inference runs on your machine, and media and audio stay local. Python and faster-whisper are still required for inference, as described above; installing a model does not install that runtime.
+
+## Subtitle languages other than English
+
+Whisper translates speech into English. For another subtitle language, MediaForge passes the English text through a local Argos Translate model. The Preferences section shows the setup commands for the selected language. Run them once in the same Python environment that MediaForge uses. For example, for French:
+
+```powershell
+python -m pip install argostranslate==1.11.0
+argospm update
+argospm install translate-en_fr
+```
+
+Initial package installation and sentence-splitting setup may need an internet connection. The audio and subtitle text are processed locally. With French selected, French dialogue is omitted, English speech is transcribed then translated, and other detected languages are translated via English. The resulting sidecar ends in `.fr.forced.srt`.
 
 ## Portable working folder and model downloads
 
@@ -47,11 +59,13 @@ The log shows the chosen device and compute type. CUDA uses FP16 when supported,
 
 ## Audio and output
 
-- Automatic audio selection prefers tagged English tracks, giving preference to non-commentary and default tracks. A single untagged track is assumed to be English. Use the 1-based audio track field for an untagged English dub in a multi-track file, or to choose a particular English track. Use automatic mode for folders containing differently ordered tracks.
-- The first pass uses voice activity detection and identifies the language of each short speech segment independently. The second pass translates confident non-English segments, keeps their positions on the original timeline, and merges the results into a single ordered SRT. You do not need to enter a list of languages or run the module once per language.
+- A single video shows a list of audio tracks with their embedded language tags, titles and available default or commentary flags. Untagged tracks show **Unknown language**. The displayed tags describe the soundtrack metadata and can differ from the languages spoken within it.
+- **0 — Automatic** prefers a track tagged with the preferred subtitle language, prioritizing regular dialogue over commentary and then the default flag. If no tag matches, it uses the only audio track or a single non-commentary default track. Select a track explicitly for ambiguous files. For a folder, `0` makes this decision separately for each video. A number selects that 1-based audio track for every video in the folder.
+- The first pass identifies the language of each short speech segment independently. The second pass translates confident speech in other languages, keeps the original timestamps, and merges the results into one ordered SRT.
+- The progress display shows the current video out of the batch, the active stage, and the percentage and estimated time remaining for stages with measurable progress. The estimate updates as work finishes and varies with the audio and model speed.
 - Existing sidecars with the exact output name are skipped, and videos are opened read-only. A video with no usable foreign-language cues gets no new sidecar. The log reports the languages found and any errors. The destination folder must be writable.
 - Temporary decoded audio uses about 230 MB of local disk per hour of video. Cancel stops the current worker and keeps completed SRTs.
-- Subtitle playback and automatic selection depend on your player. The sidecar filename uses conventional English/forced tags.
+- Subtitle playback and automatic selection depend on your player. Sidecar filenames include the selected language code and the forced tag.
 
 ## Review the result
 

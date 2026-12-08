@@ -10,6 +10,16 @@ public sealed class MediaProcessor(string ffmpeg, string ffprobe)
     private int fingerprintRuns;
     public int FingerprintRuns => Volatile.Read(ref fingerprintRuns);
     public string FFmpegPath => ffmpeg;
+    public string FFprobePath => ffprobe;
+
+    public async Task<IReadOnlyList<MediaTrack>> ProbeAudioTracksAsync(string path, CancellationToken cancellation)
+    {
+        byte[] data = await RunAsync(ffprobe, ["-v", "error", "-select_streams", "a", "-show_streams",
+            "-of", "json", path], cancellation, timeoutSeconds: 30);
+        using var json = JsonDocument.Parse(data);
+        return json.RootElement.GetProperty("streams").EnumerateArray().Select(Track).ToArray();
+    }
+
     public async Task<MediaInfo> ProbeAsync(string path, CancellationToken cancellation)
     {
         byte[] data = await RunAsync(ffprobe, ["-v", "error", "-show_format", "-show_streams", "-of", "json", path], cancellation);
@@ -48,8 +58,13 @@ public sealed class MediaProcessor(string ffmpeg, string ffprobe)
     {
         string language = "und", title = "";
         if (stream.TryGetProperty("tags", out var tags)) { language = String(tags, "language", "und"); title = String(tags, "title"); }
-        bool isDefault = stream.TryGetProperty("disposition", out var disposition) && Number(disposition, "default") == 1;
-        return new(String(stream, "codec_name", "unknown"), language, title, (int)Number(stream, "channels"), isDefault);
+        bool hasDisposition = stream.TryGetProperty("disposition", out var disposition);
+        bool isDefault = hasDisposition && Number(disposition, "default") == 1;
+        return new(String(stream, "codec_name", "unknown"), language, title, (int)Number(stream, "channels"), isDefault)
+        {
+            IsCommentary = (hasDisposition && Number(disposition, "comment") == 1) ||
+                title.Contains("commentary", StringComparison.OrdinalIgnoreCase)
+        };
     }
     public async Task<byte[]> FrameAsync(string path, double seconds, CancellationToken cancellation)
     {

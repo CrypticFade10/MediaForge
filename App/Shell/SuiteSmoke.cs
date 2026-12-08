@@ -74,6 +74,17 @@ internal static class SuiteSmoke
                 && subtitles.FindName("ModelStorageBox") is TextBox storage
                 && storage.Text == MediaForge.SubtitleModels.WhisperModels.DefaultModelsDirectory(AppContext.BaseDirectory),
                 "Subtitle model download controls use portable storage beside the executable");
+            var language = (ComboBox)subtitles.FindName("LanguageBox");
+            var previousLanguage = language.SelectedValue;
+            var alternateLanguage = Equals(previousLanguage, "fr") ? "de" : "fr";
+            language.SelectedValue = alternateLanguage;
+            ((Button)subtitles.FindName("SavePreferencesButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            subtitles.Close();
+            subtitles = shell.OpenTool("forced-subtitles");
+            language = (ComboBox)subtitles.FindName("LanguageBox");
+            Check(Equals(language.SelectedValue, alternateLanguage), "Preferred subtitle language persists after reopening");
+            language.SelectedValue = previousLanguage;
+            ((Button)subtitles.FindName("SavePreferencesButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             foreach (bool dark in new[] { false, true })
             {
                 ThemeManager.Apply(dark); subtitles.UpdateLayout();
