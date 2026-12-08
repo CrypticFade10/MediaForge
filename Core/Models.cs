@@ -58,7 +58,10 @@ public sealed class FileRecord
     }
 }
 
-public sealed record MediaTrack(string Codec, string Language, string Title, int Channels = 0, bool Default = false);
+public sealed record MediaTrack(string Codec, string Language, string Title, int Channels = 0, bool Default = false)
+{
+    public bool IsCommentary { get; init; }
+}
 public sealed record MediaInfo(double Duration, int Width, int Height, string VideoCodec, string AudioCodec)
 {
     public List<MediaTrack> AudioTracks { get; init; } = [];

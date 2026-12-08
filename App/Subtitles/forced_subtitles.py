@@ -1,6 +1,7 @@
-"""Local speech detection and English translation worker for the MediaForge launcher."""
+"""Local speech detection and translation worker for the MediaForge launcher."""
 
 import argparse
+from functools import cache
 import json
 import mmap
 import os
@@ -8,10 +9,19 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from time import monotonic
 
 SAMPLE_RATE = 16000
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".webm", ".mpg", ".mpeg"}
-ENGLISH_TAGS = {"en", "eng"}
+LANGUAGE_TAGS = {
+    "ar": {"ara"}, "zh": {"chi", "zho", "cmn"}, "cs": {"ces", "cze"}, "da": {"dan"},
+    "nl": {"dut", "nld"}, "en": {"eng"}, "fi": {"fin"}, "fr": {"fra", "fre"},
+    "de": {"deu", "ger"}, "el": {"ell", "gre"}, "he": {"heb"}, "hi": {"hin"},
+    "hu": {"hun"}, "id": {"ind"}, "it": {"ita"}, "ja": {"jpn"}, "ko": {"kor"},
+    "pl": {"pol"}, "pt": {"por"}, "ro": {"ron", "rum"}, "ru": {"rus"}, "es": {"spa"},
+    "sv": {"swe"}, "th": {"tha"}, "tr": {"tur"}, "uk": {"ukr"}, "vi": {"vie"},
+}
+PROGRESS_PREFIX = "MEDIAFORGE_PROGRESS "
 
 
 def run_tool(command):
@@ -21,48 +31,98 @@ def run_tool(command):
     return result.stdout
 
 
-def choose_audio(streams, override):
+def commentary(stream):
+    return (stream.get("disposition", {}).get("comment", 0)
+            or "commentary" in stream.get("tags", {}).get("title", "").casefold())
+
+
+def choose_audio(streams, override, target_language="en"):
+    if not streams:
+        raise ValueError("No audio tracks found.")
     if override:
         if override > len(streams):
             raise ValueError(f"Audio track {override} is unavailable.")
         return streams[override - 1]
-    english = [stream for stream in streams if stream_language(stream) in ENGLISH_TAGS]
-    if english:
-        # Prefer the default English track, and avoid commentary when tagged.
-        return max(english, key=lambda stream: (
-            not stream.get("disposition", {}).get("comment", 0)
-            and "commentary" not in stream.get("tags", {}).get("title", "").casefold(),
+    matching_tags = LANGUAGE_TAGS.get(target_language, set()) | {target_language}
+    matching = [stream for stream in streams if stream_language(stream) in matching_tags]
+    if matching:
+        return max(matching, key=lambda stream: (
+            not commentary(stream),
             stream.get("disposition", {}).get("default", 0),
         ))
-    if len(streams) == 1 and stream_language(streams[0]) in {"", "und"}:
+    if len(streams) == 1:
         return streams[0]
-    raise ValueError("No English audio track identified. Select a track manually if the English audio is untagged.")
+    defaults = [stream for stream in streams if not commentary(stream) and stream.get("disposition", {}).get("default")]
+    if len(defaults) == 1:
+        return defaults[0]
+    raise ValueError(f"No audio track matched {target_language} and there is no single default track. Select the audio track manually.")
 
 
 def stream_language(stream):
-    return stream.get("tags", {}).get("language", "").casefold().replace("_", "-").split("-")[0]
+    return stream.get("tags", {}).get("language", "").strip().casefold().replace("_", "-").split("-")[0]
 
 
-def find_dialogue(audio, spans, model, confidence):
+@cache
+def load_text_translator(target_language):
+    if target_language == "en":
+        return None
+    try:
+        from argostranslate import translate
+    except ImportError as error:
+        raise RuntimeError("Install Argos Translate in this Python environment: python -m pip install argostranslate==1.11.0") from error
+    source = translate.get_language_from_code("en")
+    target = translate.get_language_from_code(target_language)
+    route = source.get_translation(target) if source and target else None
+    if route is None:
+        raise ValueError(f"Install the selected language model: argospm update, then argospm install translate-en_{target_language}.")
+    return route.translate
+
+
+def progress_counter(report, stage, total):
+    started = monotonic()
+    last_report = started
+    report(stage, 0, total)
+
+    def update(completed):
+        nonlocal last_report
+        now = monotonic()
+        if completed == total or now - last_report >= 0.5:
+            elapsed = now - started
+            eta = elapsed * (total - completed) / completed if elapsed >= 1 and completed else None
+            report(stage, completed, total, eta)
+            last_report = now
+
+    return update
+
+
+def find_dialogue(audio, spans, model, confidence, target_language, report):
     candidates = []
     uncertain = 0
+    update = progress_counter(report, "Identifying speech languages", len(spans))
     for index, (start, end) in enumerate(spans, 1):
-        if index % 100 == 0:
-            print(f"Pass 1: checked {index}/{len(spans)} speech segments.", flush=True)
         clip = audio[start:end]
         language, probability, _ = model.detect_language(audio=clip)
         if probability < confidence:
             uncertain += 1
-        elif language != "en":
+        elif language != target_language:
             candidates.append((start, end, language))
+        update(index)
 
     if uncertain:
         print(f"Skipped {uncertain} speech segments with uncertain language.", flush=True)
-    print(f"Pass 2: translating {len(candidates)} segment(s).", flush=True)
-    for start, end, language in candidates:
+    print(f"Pass 2: translating {len(candidates)} segment(s) to {target_language}.", flush=True)
+    if not candidates:
+        return
+    if target_language != "en":
+        report("Preparing text translation")
+    translate_text = load_text_translator(target_language)
+    update = progress_counter(report, "Translating dialogue", len(candidates))
+    for index, (start, end, language) in enumerate(candidates, 1):
         clip = audio[start:end]
+        # Whisper translates into English. English speech only needs transcription.
         segments, _ = model.transcribe(
-            clip, language=language, task="translate", condition_on_previous_text=False,
+            clip, language=language, task="transcribe" if language == "en" else "translate",
+            condition_on_previous_text=False,
             beam_size=5, vad_filter=False, log_progress=False,
         )
         clip_length = len(clip) / SAMPLE_RATE
@@ -71,8 +131,13 @@ def find_dialogue(audio, spans, model, confidence):
             cue_start = max(0.0, segment.start)
             cue_end = min(clip_length, segment.end)
             if text and round(cue_end * 1000) > round(cue_start * 1000):
+                if translate_text is not None:
+                    text = " ".join(translate_text(text).split())
+                if not text:
+                    continue
                 offset = start / SAMPLE_RATE
                 yield offset + cue_start, offset + cue_end, text, language
+        update(index)
 
 
 def timestamp(seconds):
@@ -100,26 +165,30 @@ def write_srt(output, cues):
             temporary.unlink(missing_ok=True)
 
 
-def speech_spans(audio, get_speech_timestamps, options):
+def speech_spans(audio, get_speech_timestamps, options, report):
     # Limit the VAD working set while retaining the original media timeline.
     block_size = 180 * SAMPLE_RATE
-    for begin in range(0, len(audio), block_size):
+    blocks = range(0, len(audio), block_size)
+    update = progress_counter(report, "Finding speech", len(blocks))
+    for index, begin in enumerate(blocks, 1):
         block = audio[begin:begin + block_size]
         for span in get_speech_timestamps(block, options):
             yield begin + span["start"], begin + span["end"]
+        update(index)
 
 
-def process_video(path, output, args, get_model):
+def process_video(path, output, args, get_model, report):
     import numpy as np
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     streams = json.loads(run_tool([
         args.ffprobe, "-v", "error", "-select_streams", "a", "-show_streams", "-of", "json", str(path),
     ])).get("streams", [])
-    track = choose_audio(streams, args.audio_track)
-    print(f"Decoding audio track {streams.index(track) + 1}.", flush=True)
+    track = choose_audio(streams, args.audio_track, args.target_language)
+    print(f"Decoding audio track {streams.index(track) + 1} ({stream_language(track) or 'untagged'}).", flush=True)
     pcm = Path(args.work_dir) / "audio.f32"
     try:
+        report("Decoding audio")
         run_tool([
             args.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-copyts",
             "-start_at_zero", "-i", str(path), "-map", f"0:{track['index']}",
@@ -135,8 +204,12 @@ def process_video(path, output, args, get_model):
                 audio = np.ndarray(shape=(len(mapped) // 4,), dtype="<f4", buffer=mapped)
                 options = VadOptions(min_speech_duration_ms=200, min_silence_duration_ms=300,
                                      max_speech_duration_s=6, speech_pad_ms=100)
-                spans = list(speech_spans(audio, get_speech_timestamps, options))
-                cues = list(find_dialogue(audio, spans, get_model(), args.confidence)) if spans else []
+                spans = list(speech_spans(audio, get_speech_timestamps, options, report))
+                cues = []
+                if spans:
+                    report("Preparing speech model")
+                    cues = list(find_dialogue(audio, spans, get_model(), args.confidence,
+                                              args.target_language, report))
                 del audio
     finally:
         pcm.unlink(missing_ok=True)
@@ -144,6 +217,7 @@ def process_video(path, output, args, get_model):
     if not cues:
         print("No confident foreign-language cues found.", flush=True)
         return False
+    report("Writing SRT")
     write_srt(output, sorted(cues))
     languages = ", ".join(sorted({language for _, _, _, language in cues}))
     print(f"Created {output} ({len(cues)} cues; detected languages: {languages}).", flush=True)
@@ -206,6 +280,7 @@ def main():
     models.add_argument("--model-dir", type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--audio-track", type=int, default=0)
+    parser.add_argument("--target-language", choices=sorted(LANGUAGE_TAGS), default="en")
     parser.add_argument("--confidence", type=float, default=0.65)
     args = parser.parse_args()
     if args.audio_track < 0 or not 0 <= args.confidence <= 1:
@@ -251,12 +326,19 @@ def main():
 
     created = skipped = no_cues = failed = 0
     for index, path in enumerate(paths, 1):
-        output = path.with_suffix(".en.forced.srt")
+        def report(stage, completed=None, total=None, eta=None):
+            print(PROGRESS_PREFIX + json.dumps({
+                "stage": stage, "file": index, "files": len(paths),
+                "completed": completed, "total": total, "eta": eta,
+            }), flush=True)
+
+        output = path.with_suffix(f".{args.target_language}.forced.srt")
         print(f"[{index}/{len(paths)}] {path}", flush=True)
+        report("Checking video")
         try:
             if output.exists():
                 raise FileExistsError(output)
-            if process_video(path, output, args, get_model):
+            if process_video(path, output, args, get_model, report):
                 created += 1
             else:
                 no_cues += 1

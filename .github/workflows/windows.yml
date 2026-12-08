@@ -17,6 +17,8 @@ jobs:
       version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check forced subtitle worker
+        run: python -B -m unittest discover -s Tests -p test_forced_subtitles.py
       - name: Read suite version
         id: metadata
         shell: pwsh

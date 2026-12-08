@@ -9,7 +9,7 @@
    <StackPanel>
     <TextBlock Text="Forced Subtitle Generator" Foreground="{DynamicResource HeaderForeground}" FontSize="28" FontWeight="SemiBold"/>
     <TextBlock Margin="0,6,0,0" Foreground="{DynamicResource HeaderMuted}" TextWrapping="Wrap"
-     Text="Translate foreign-language speech on an English audio track into an English forced SRT."/>
+     Text="Translate dialogue spoken in other languages into your preferred subtitle language."/>
    </StackPanel>
   </Border>
   <ScrollViewer Grid.Row="1" Margin="24,16,24,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -18,8 +18,32 @@
     <DockPanel Margin="0,6,0,12">
      <Button DockPanel.Dock="Right" Margin="8,0,0,0" Content="Choose folder…" Click="BrowseFolder_Click"/>
      <Button DockPanel.Dock="Right" Margin="8,0,0,0" Content="Choose video…" Click="BrowseVideo_Click"/>
-     <TextBox x:Name="InputBox"/>
+     <TextBox x:Name="InputBox" TextChanged="Input_Changed"/>
     </DockPanel>
+    <TextBlock Text="Audio track"/>
+    <ComboBox x:Name="AudioTracksBox" DisplayMemberPath="Label" SelectedValuePath="Number"
+      AutomationProperties.Name="Audio track" Visibility="Collapsed" Margin="0,6,0,0"/>
+    <TextBox x:Name="TrackBox" Text="0" Margin="0,6,0,0" AutomationProperties.Name="Audio track number"
+      ToolTip="Enter 0 for automatic selection or a 1-based audio track number."/>
+    <TextBlock x:Name="AudioTracksText" Text="Choose a video to see its audio tracks. Enter 0 for automatic selection."
+      Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,5,0,12"/>
+    <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+      Padding="12" Margin="0,0,0,12">
+     <StackPanel>
+      <TextBlock Text="Preferences" FontSize="16" FontWeight="SemiBold"/>
+      <TextBlock Text="Preferred subtitle language" Margin="0,7,0,0"/>
+      <DockPanel Margin="0,6,0,0" HorizontalAlignment="Left">
+       <Button x:Name="SavePreferencesButton" DockPanel.Dock="Right" Margin="8,0,0,0"
+        Content="Save preference" Click="SavePreferences_Click"/>
+       <ComboBox x:Name="LanguageBox" Width="200" DisplayMemberPath="Name" SelectedValuePath="Code"
+        AutomationProperties.Name="Preferred subtitle language" SelectionChanged="Language_Changed"/>
+      </DockPanel>
+      <TextBlock x:Name="LanguageText" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,0"/>
+      <TextBox x:Name="TranslationSetupBox" IsReadOnly="True" Visibility="Collapsed" Margin="0,5,0,0"
+        AutomationProperties.Name="Optional translation setup commands"/>
+      <TextBlock x:Name="PreferencesStatus" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed"/>
+     </StackPanel>
+    </Border>
     <TextBlock Text="Python executable"/>
     <TextBox x:Name="PythonBox" Text="python.exe" Margin="0,6,0,6"/>
     <TextBlock Text="One-time Python setup" Foreground="{DynamicResource MutedBrush}"/>
@@ -36,10 +60,6 @@
       <ComboBox x:Name="DeviceBox" SelectedIndex="0" Width="145" Margin="0,6,0,0">
        <ComboBoxItem Content="CPU"/><ComboBoxItem Content="NVIDIA CUDA"/>
       </ComboBox>
-     </StackPanel>
-     <StackPanel>
-      <TextBlock Text="Audio track (0 = automatic)"/>
-      <TextBox x:Name="TrackBox" Text="0" Margin="0,6,0,0" ToolTip="Enter the 1-based audio track number to override automatic English track selection."/>
      </StackPanel>
     </WrapPanel>
     <TextBlock Margin="0,12,0,0" Text="Model download folder"/>
@@ -61,13 +81,14 @@
    </StackPanel>
   </ScrollViewer>
   <StackPanel Grid.Row="2" Margin="24,4,24,10">
-   <ProgressBar x:Name="DownloadProgress" Minimum="0" Maximum="100" Height="6" Margin="0,12,0,0" Visibility="Collapsed"/>
-   <TextBlock x:Name="DownloadProgressText" TextWrapping="Wrap" FontSize="12" Margin="0,5,0,0" Visibility="Collapsed"/>
+   <ProgressBar x:Name="WorkProgress" Minimum="0" Maximum="100" Height="6" Margin="0,12,0,0" Visibility="Collapsed"
+     AutomationProperties.Name="Subtitle generator progress"/>
+   <TextBlock x:Name="WorkProgressText" TextWrapping="Wrap" FontSize="12" Margin="0,5,0,0" Visibility="Collapsed"/>
    <StackPanel Orientation="Horizontal" Margin="0,14,0,8">
     <Button x:Name="StartButton" Content="Generate forced SRT" Click="Start_Click"/>
     <Button x:Name="CancelButton" Margin="8,0,0,0" Content="Cancel" IsEnabled="False" Click="Cancel_Click"/>
    </StackPanel>
-   <TextBlock x:Name="StatusText" Text="Outputs are saved beside the videos as .en.forced.srt." TextWrapping="Wrap"/>
+   <TextBlock x:Name="StatusText" Text="Forced SRTs are saved beside the videos." TextWrapping="Wrap"/>
   </StackPanel>
   <TextBox x:Name="LogBox" Grid.Row="3" Margin="24,0,24,18" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
  </Grid>
