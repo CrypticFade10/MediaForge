@@ -77,6 +77,10 @@ internal static class SuiteSmoke
             Check(subtitles.FindName("CheckRuntimeButton") is Button { IsEnabled: true }
                 && subtitles.FindName("CopyDiagnosticsButton") is Button { IsEnabled: false },
                 "Subtitle diagnostics are available before opening a video, with copying enabled after a check");
+            Check(subtitles.FindName("RecoveryPassesBox") is ComboBox { SelectedIndex: 2 }
+                && subtitles.FindName("LanguageModelsBox") is TextBox
+                && subtitles.FindName("OnlineLookupBox") is CheckBox { IsChecked: false },
+                "Subtitle recovery passes, model assignments and opt-in online lookup are available");
             var language = (ComboBox)subtitles.FindName("LanguageBox");
             var previousLanguage = language.SelectedValue;
             var alternateLanguage = Equals(previousLanguage, "fr") ? "de" : "fr";

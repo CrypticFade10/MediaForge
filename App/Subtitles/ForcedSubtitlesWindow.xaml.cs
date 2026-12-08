@@ -22,12 +22,14 @@ public partial class ForcedSubtitlesWindow : Window
     private int modelStatusRevision;
     private static readonly HttpClient ModelHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
     private string ModelsDirectory => Path.GetFullPath(ModelStorageBox.Text.Trim().Trim('"'));
-    private string SelectedPreset => (string)((ComboBoxItem)ModelBox.SelectedItem).Content;
+    private string SelectedPreset => (string)ModelBox.SelectedItem;
 
     public ForcedSubtitlesWindow(ToolContext context)
     {
         this.context = context;
         InitializeComponent();
+        ModelBox.ItemsSource = WhisperModels.Presets;
+        ModelBox.SelectedItem = "medium";
         LoadPreferences();
         ModelStorageBox.Text = WhisperModels.DefaultModelsDirectory(AppContext.BaseDirectory);
         RefreshModelStatus();
@@ -75,9 +77,9 @@ public partial class ForcedSubtitlesWindow : Window
         StatusText.Text = p.Stage + "…";
     });
 
-    private async Task<string> EnsurePresetAsync(bool checkServer, CancellationToken token)
+    private async Task<string> EnsurePresetAsync(bool checkServer, CancellationToken token, string? overridePreset = null)
     {
-        string preset = SelectedPreset, root = ModelsDirectory;
+        string preset = overridePreset ?? SelectedPreset, root = ModelsDirectory;
         var installed = await Task.Run(() => WhisperModels.FindInstalled(root, preset), token);
         if (!checkServer && installed != null) { AppendLog($"Using downloaded {preset}: {installed.Directory}"); return installed.Directory; }
         AppendLog($"Downloading {preset} into {root}. Media files are not uploaded.");
@@ -188,6 +190,12 @@ public partial class ForcedSubtitlesWindow : Window
 
     private async void Start_Click(object sender, RoutedEventArgs e) => await RunSubtitleWorkerAsync(checkOnly: false);
 
+    private void BrowseReference_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Filter = "SubRip subtitles (*.srt)|*.srt" };
+        if (dialog.ShowDialog(this) == true) ReferenceSrtBox.Text = dialog.FileName;
+    }
+
     private async Task RunSubtitleWorkerAsync(bool checkOnly)
     {
         if (cancellation != null || (!checkOnly && audioProbe != null)) return;
@@ -198,6 +206,34 @@ public partial class ForcedSubtitlesWindow : Window
         {
             StatusText.Text = checkOnly ? "Choose a Python executable." :
                 "Choose a video or folder, a Python executable and a valid audio track number.";
+            return;
+        }
+
+        bool online = !checkOnly && OnlineLookupBox.IsChecked == true;
+        string titleId = online ? TitleIdBox.Text.Trim() : "";
+        string apiKey = online ? SubtitleApiKeyBox.Password.Trim() : "";
+        string referenceSrt = checkOnly ? "" : ReferenceSrtBox.Text.Trim().Trim('"');
+        if (online && apiKey.Length == 0 &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENSUBTITLES_API_KEY")))
+        {
+            StatusText.Text = "Enter an OpenSubtitles API key or turn off online lookup.";
+            return;
+        }
+        if (online && titleId.Length > 0 &&
+            !System.Text.RegularExpressions.Regex.IsMatch(titleId, @"\A(?:[0-9]{1,10}|tt[0-9]{5,12})\z",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            StatusText.Text = "Enter a numeric TMDB ID or an IMDb ID starting with tt.";
+            return;
+        }
+        if ((titleId.Length > 0 || referenceSrt.Length > 0) && !File.Exists(input))
+        {
+            StatusText.Text = "A manual title ID or reference SRT requires a single video.";
+            return;
+        }
+        if (referenceSrt.Length > 0 && !File.Exists(referenceSrt))
+        {
+            StatusText.Text = "Choose an accessible reference SRT.";
             return;
         }
 
@@ -246,7 +282,43 @@ public partial class ForcedSubtitlesWindow : Window
                 checkingRuntime = false;
             }
 
+            string[] hints = LanguageHintsBox.Text.Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (hints.Any(code => !IsLanguageCode(code)))
+                throw new ArgumentException("Use two- or three-letter language codes, such as de, it or fr.");
+            var modelRules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in LanguageModelsBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string[] parts = line.Split('=', 2, StringSplitOptions.TrimEntries);
+                if (parts.Length != 2 || !IsLanguageCode(parts[0]) || parts[1].Length == 0 ||
+                    !modelRules.TryAdd(parts[0].ToLowerInvariant(), parts[1].Trim('"')))
+                    throw new ArgumentException("Enter one unique language model per line, such as de=large-v3.");
+            }
+
             if (localModel.Length == 0) localModel = await EnsurePresetAsync(false, run.Token);
+            var modelPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+            var downloadedPresets = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (LocalModelBox.Text.Trim().Length == 0) downloadedPresets.Add(SelectedPreset, localModel);
+            foreach (var (language, selection) in modelRules)
+            {
+                string preset = selection.ToLowerInvariant();
+                string directory;
+                if (WhisperModels.Presets.Contains(preset))
+                {
+                    if (!downloadedPresets.TryGetValue(preset, out var installed))
+                    {
+                        installed = await EnsurePresetAsync(false, run.Token, preset);
+                        downloadedPresets.Add(preset, installed);
+                    }
+                    directory = installed;
+                }
+                else
+                {
+                    directory = Path.GetFullPath(selection);
+                    if (!Directory.Exists(directory))
+                        throw new IOException($"The model folder for {language} does not exist: {directory}");
+                }
+                modelPaths.Add(language, directory);
+            }
             if (!Directory.Exists(localModel)) throw new IOException("The selected local model folder does not exist.");
             var processor = await Task.Run(() => ToolBundle.Prepare(App.DataDirectory));
             run.Token.ThrowIfCancellationRequested();
@@ -256,11 +328,25 @@ public partial class ForcedSubtitlesWindow : Window
             WorkProgress.IsIndeterminate = true;
             WorkProgressText.Visibility = Visibility.Visible;
             WorkProgressText.Text = "Starting subtitle worker…";
-            int exitCode = await RunWorkerAsync(python, script, [
+            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Tools.subtitle_sources.py")
+                ?? throw new IOException("The subtitle sources module is missing."))
+            using (var file = File.Create(Path.Combine(workDirectory, "subtitle_sources.py")))
+                resource.CopyTo(file);
+
+            List<string> arguments = [
                 Path.GetFullPath(input), "--ffmpeg", processor.FFmpegPath, "--ffprobe", processor.FFprobePath,
                 "--work-dir", workDirectory, "--device", device, "--target-language", targetLanguage,
                 "--audio-track", track.ToString(CultureInfo.InvariantCulture), "--model-dir", Path.GetFullPath(localModel)
-            ], run.Token);
+            ];
+            arguments.AddRange(["--recovery-passes", RecoveryPassesBox.SelectedIndex.ToString(CultureInfo.InvariantCulture)]);
+            if (hints.Length > 0) arguments.AddRange(["--language-hints", string.Join(",", hints).ToLowerInvariant()]);
+            foreach (var (language, directory) in modelPaths)
+                arguments.AddRange(["--language-model", $"{language}={directory}"]);
+            if (EnhancedCopyBox.IsChecked == true) arguments.Add("--enhanced-copy");
+            if (online) arguments.Add("--online");
+            if (titleId.Length > 0) arguments.AddRange(["--title-id", titleId]);
+            if (referenceSrt.Length > 0) arguments.AddRange(["--reference-srt", Path.GetFullPath(referenceSrt)]);
+            int exitCode = await RunWorkerAsync(python, script, arguments, run.Token, apiKey: apiKey);
             StatusText.Text = exitCode == 0 ? "Finished. See the log for results." : "Finished with errors. See the log for details.";
         }
         catch (OperationCanceledException)
@@ -299,7 +385,7 @@ public partial class ForcedSubtitlesWindow : Window
         }
     }
 
-    private async Task<int> RunWorkerAsync(string python, string script, IReadOnlyList<string> args, CancellationToken token, StringBuilder? diagnostics = null)
+    private async Task<int> RunWorkerAsync(string python, string script, IReadOnlyList<string> args, CancellationToken token, StringBuilder? diagnostics = null, string apiKey = "")
     {
         token.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(python)
@@ -318,6 +404,7 @@ public partial class ForcedSubtitlesWindow : Window
             start.ArgumentList.Add(argument);
         start.Environment["HF_HUB_OFFLINE"] = "1";
         start.Environment["TRANSFORMERS_OFFLINE"] = "1";
+        if (apiKey.Length > 0) start.Environment["OPENSUBTITLES_API_KEY"] = apiKey;
 
         using var process = Process.Start(start) ?? throw new IOException("Unable to start Python.");
         using var registration = token.Register(() =>
@@ -342,6 +429,8 @@ public partial class ForcedSubtitlesWindow : Window
         token.ThrowIfCancellationRequested();
         return process.ExitCode;
     }
+
+    private static bool IsLanguageCode(string code) => code.Length is 2 or 3 && code.All(char.IsAsciiLetter);
 
     private bool TryGetAudioTrack(out int track)
     {
